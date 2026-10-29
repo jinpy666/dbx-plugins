@@ -46,7 +46,12 @@ smoke 的断言也只覆盖自家工具的 required 字段。
    properties 形状），违规即 DRIFT；
 2. **sidecar 端红线测试**：序列化层 Go nil 切片问题由
    `tools_schema_test.go` 钉死（marshal 全文不得含 `"required":null`）；
-3. **新 MCP 宿主接入前**必跑 L2 A+ 透镜（§6）。
+3. **新 MCP 宿主接入前**必跑 L2 A+ 透镜（§6）；
+4. **2026-07-28 结果信封纳入 A+ 透镜**（2026-10-29）：所有成功结果必须带
+   `resultType:"complete"`，`tools/list` 另需 `ttlMs`(int≥0) +
+   `cacheScope`(public|private)，`initialize` 版本须落在受支持集合、
+   `server/discover` 须返回两版集合——缺失同样整服务器被拒收（ssh
+   2026-10-28 真机事故：只回 `{resultType, tools}` 即失败）。
 
 ## 4. 缺口登记
 

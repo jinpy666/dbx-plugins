@@ -10,10 +10,26 @@
 
 | 条目 | 契约 | 验收方式 |
 | --- | --- | --- |
-| stdio 模式 | `--mcp` 启动 JSON-RPC 2.0（MCP 2024-11-05），`initialize`→`tools/list`→`tools/call` | 各 smoke initialize/tools 段 |
+| stdio 模式 | `--mcp` 启动 JSON-RPC 2.0（MCP `2026-07-28` / `2024-11-05`），`initialize`→`tools/list`→`tools/call` | 各 smoke initialize/tools 段 |
 | serverInfo.name | 完整插件 id（`io.dbx.ssh` / `io.dbx.ldap` / `io.dbx.files` / `io.dbx.kafka`） | smoke initialize 断言 |
 | 方法面 | `mcp/tools`、`mcp/call`、`mcp/settings/get\|set`（workbench 桥模式）；stdio 为 JSON-RPC 面 | 各 smoke |
 | 未注册方法/工具 | smoke 必须 **SKIP 不 FAIL**（硬性规则 5） | 各 smoke SKIP 语义 |
+
+**协议版本一致性（2026-07-28 修订版，四插件同款）**：ssh 于 2026-10 先行适配，
+ldap/files/kafka 2026-10-29 拉齐。四家 stdio 面共同契约：
+
+- `initialize` 的 `protocolVersion` 命中 `[2026-07-28, 2024-11-05]` 时原样回显，
+  否则回落 `2024-11-05`（各修订版通用协商规则）。
+- 所有成功 `result` 统一携带 `resultType:"complete"`（2026-07-28 硬性要求；
+  缺失即 complete 的桥接只对更早修订版 peer 生效，旧 peer 忽略该字段）。
+- `server/discover` 返回 `{supportedVersions, capabilities}`（2026-07-28 起
+  initialize 握手移除后的发现通道；MAY 调用，未知方法 -32601 只会在新客户端
+  眼里把服务器标成 pre-2026）。
+- `tools/list` 结果带缓存信封 `ttlMs:0` + `cacheScope:"private"`（该修订版必填
+  且严格校验、无兜底；0/private = 永不缓存——连接态会带外变化）。缺失会被
+  严格宿主拒绝整台服务器。
+- 验收：各插件 smoke 的 initialize/tools-list 段 + 单测；ssh 额外有
+  `tool_call_results_carry_result_type`。
 
 ## 2. JSON-RPC 错误码分档（第三轮统一；第六轮按模式分流）
 

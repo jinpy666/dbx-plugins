@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Build the DBX web docker image with the workspace plugins baked in.
 #
-# The bundled-plugin list (ssh/ldap/files/kafka) lives in deploy/web/Dockerfile
-# (Stage 2/3 COPY + packaging loops + plugins.tsv); this script passes the
-# whole workspace as build context and needs no per-plugin changes.
+# The bundled-plugin list (ssh/ldap/files/kafka/dbx-mail) lives in
+# deploy/web/Dockerfile (Stage 2/3 COPY + packaging loops + plugins.tsv); this
+# script passes the whole workspace as build context and needs no per-plugin
+# changes.
 #
 # Two build contexts are used:
 #   .                 -> this workspace (plugins + deploy/web)
@@ -97,7 +98,9 @@ CONTAINER="dbx-web-plugins-smoke-$$"
 VOLUME="dbx-web-plugins-smoke-$$"
 docker volume create "$VOLUME" >/dev/null
 docker run -d --rm --name "$CONTAINER" -e DBX_DISABLE_PASSWORD=1 -v "$VOLUME":/app/data "$TAG" >/dev/null
-trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1; docker volume rm "$VOLUME" >/dev/null 2>&1' EXIT
+# || true：容器/卷可能已被 step-4 的前缀清扫先行删除（no such container 会让
+# EXIT trap 的失败码覆盖整条流水线的成功退出码）
+trap 'docker rm -f "$CONTAINER" >/dev/null 2>&1 || true; docker volume rm "$VOLUME" >/dev/null 2>&1 || true' EXIT
 sleep 5
 echo "---- bundled plugin store inside container ----"
 docker exec "$CONTAINER" sh -c 'ls /app/plugins-builtin/ && cat /app/plugins-builtin/plugins.tsv'

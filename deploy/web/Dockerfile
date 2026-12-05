@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 # =============================================================================
-# DBX web 镜像（含本工作区四插件 io.dbx.ssh / io.dbx.ldap / io.dbx.files /
-# io.dbx.kafka；插件清单硬编码于下方 Stage 2/3 的 COPY 与 for 循环）
+# DBX web 镜像（含本工作区插件 io.dbx.ssh / io.dbx.ldap / io.dbx.files /
+# io.dbx.kafka / com.mjj3610.mail；插件清单硬编码于下方 Stage 2/3 的 COPY 与
+# for 循环）
 #
 # 参考官方 deploy/Dockerfile 的构建方式（frontend + zigbuild 交叉 backend +
 # debian-slim 运行时），在其上增加插件层：
@@ -34,24 +35,28 @@ COPY --from=host plugins/ plugins/
 COPY --from=host crates/dbx-core/assets/database-drivers.manifest.json crates/dbx-core/assets/database-drivers.manifest.json
 RUN pnpm build
 
-# ---- Stage 2: 插件前端（三插件自包含 UI，产出 <plugin>/ui/index.html） --------
+# ---- Stage 2: 插件前端（五插件自包含 UI，产出 <plugin>/ui/index.html） --------
 FROM --platform=$BUILDPLATFORM node:22-slim AS plugin-ui
 WORKDIR /build
+# pnpm 11 的 @pnpm/exe 二进制依赖 libatomic（node:22-slim 不自带）
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/*
 COPY ssh/frontend/ ssh/frontend/
 COPY files/frontend/ files/frontend/
 COPY ldap/frontend/ ldap/frontend/
 COPY kafka/frontend/ kafka/frontend/
 # 插件前端引用各插件仓内 shared/frontend（相对 frontend 的 ../..），须一并拷入；
-# 工作区根 shared/ 是同步源，不是插件构建的解析目标
+# 工作区根 shared/ 是同步源，不是插件构建的解析目标。
+# 另有跨出 frontend/ 的仓根引用：assets/（PluginLogo ?raw）、ssh/scripts/ 等。
 COPY ssh/shared/ ssh/shared/
 COPY files/shared/ files/shared/
 COPY ldap/shared/ ldap/shared/
 COPY kafka/shared/ kafka/shared/
-# 插件前端 ?raw 引用插件根 assets/（如 PluginLogo 的 plugin.svg）
 COPY ssh/assets/ ssh/assets/
 COPY files/assets/ files/assets/
 COPY ldap/assets/ ldap/assets/
 COPY kafka/assets/ kafka/assets/
+COPY ssh/scripts/ ssh/scripts/
 # pnpm store 走 cache mount：四个前端依赖在层失效（源码变更）后不必全量重拉，
 # 与 Stage 1 的宿主前端同一份 store。pnpm>=11 自管版本会改用 @pnpm/exe 独立
 # 二进制，依赖 libatomic（node:22-slim 未带），须先装上。
@@ -66,6 +71,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
     && mkdir -p /out/overlay \
     && for p in ssh files ldap kafka; do mkdir -p "/out/overlay/$p" && cp -R "/build/$p/ui" "/out/overlay/$p/ui"; done
 
+# dbx-mail 的 UI 是仓库根级 vite 项目（npm + package-lock，非 pnpm 子目录项目），
+# 单独构建；产物 ui/ 与其 manifest 的 ui.root 一致。
+COPY dbx-mail/package.json dbx-mail/package-lock.json dbx-mail/tsconfig.json \
+     dbx-mail/vite.config.ts dbx-mail/index.html /build/dbx-mail/
+COPY dbx-mail/src/ /build/dbx-mail/src/
+# src 里跨出 src/ 引用 mail 仓自己的 shared/frontend（pluginStorage、主题桥）
+COPY dbx-mail/shared/ /build/dbx-mail/shared/
+RUN --mount=type=cache,target=/root/.npm,id=npm-dbx-mail \
+    cd /build/dbx-mail \
+    && npm ci --no-audit --no-fund \
+    && npm run build \
+    && mkdir -p /out/overlay/dbx-mail \
+    && cp -R /build/dbx-mail/ui /out/overlay/dbx-mail/ui
+
 # ---- Stage 3: 交叉编译 dbx-web/install_plugin + 打包 Linux .dbxp --------------
 FROM --platform=$BUILDPLATFORM rust:1-bookworm AS backend
 ARG TARGETARCH
@@ -76,7 +95,7 @@ WORKDIR /build/ws
 RUN dpkg --add-architecture arm64 \
     && apt-get update && apt-get install -y --no-install-recommends \
     build-essential cmake pkg-config perl python3-pip gcc-aarch64-linux-gnu \
-    libfontconfig-dev:arm64 libfreetype-dev:arm64 \
+    libfontconfig-dev:arm64 libfreetype-dev:arm64 libudev-dev:arm64 libdbus-1-dev:arm64 \
     && pip3 install --break-system-packages ziglang \
     && cargo install cargo-zigbuild \
     && rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu \
@@ -107,6 +126,7 @@ COPY ssh/ ssh/
 COPY files/ files/
 COPY ldap/ ldap/
 COPY kafka/ kafka/
+COPY dbx-mail/ dbx-mail/
 # 覆盖插件 UI 构建产物（frontend build 生成 ui/index.html）
 COPY --from=plugin-ui /out/overlay/ ./
 
@@ -141,8 +161,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     && cargo build --release \
     && mkdir -p /out/cli && cp target/release/dbx-plugin /out/cli/
 
-# ---- 打包三插件为 Linux .dbxp + 生成 entrypoint 安装清单 ----------------------
-# ssh/files 的 Rust sidecar：与本地 build.sh 同款技巧——把 CLI 打包时的内部
+# ---- 打包五插件为 Linux .dbxp + 生成 entrypoint 安装清单 ----------------------
+# ssh/files/dbx-mail 的 Rust sidecar：与本地 build.sh 同款技巧——把 CLI 打包时的内部
 # cargo build 指到插件 backend/target 的 cache mount，跨次构建增量复用（CLI
 # 会复用并保留该目录；没有它 CLI 用完即删的 dist/.build-rust-<target> 等于每次
 # 全量重编）。registry/git 与上面各 RUN 同 id，同 builder 内跨层共享下载缓存。
@@ -150,16 +170,22 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     --mount=type=cache,target=/usr/local/cargo/git,id=cargo-git \
     --mount=type=cache,target=/build/ws/ssh/backend/target,id=target-ssh \
     --mount=type=cache,target=/build/ws/files/backend/target,id=target-files \
+    --mount=type=cache,target=/build/ws/dbx-mail/backend/target,id=target-dbx-mail \
     RUST_TARGET="$(cat /tmp/rust_target)" \
     && GOARCH="$(cat /tmp/goarch)" \
+    && ARCH_PREFIX="$(echo "$RUST_TARGET" | cut -d- -f1)-linux-gnu" \
     && CLI=/out/cli/dbx-plugin \
     && mkdir -p /out/plugins /out/linux \
     # files 的 package.include 含 bin/（本地空目录，git 不跟踪空目录，检出即缺失）
     && mkdir -p /build/ws/files/bin \
-    && for p in ssh files; do \
+    && for p in ssh files dbx-mail; do \
          cd "/build/ws/$p" \
          && env -u DBX_PLUGIN_SDK_ROOT PATH="/wrappers:$PATH" DBX_RUST_TARGET="$RUST_TARGET" \
               CARGO_TARGET_DIR="/build/ws/$p/backend/target" \
+              PKG_CONFIG_PATH="/usr/lib/$ARCH_PREFIX/pkgconfig" \
+              PKG_CONFIG_ALLOW_SYSTEM_LIBS=1 PKG_CONFIG_ALLOW_SYSTEM_CFLAGS=1 \
+              PKG_CONFIG_SYSROOT_DIR="/" \
+              RUSTFLAGS="-L native=/usr/lib/$ARCH_PREFIX" \
               NO_COLOR=1 "$CLI" package . \
          && cp dist/*.dbxp /out/plugins/ || exit 1; \
        done \
@@ -170,7 +196,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
          && cp dist/*.dbxp /out/plugins/ || exit 1; \
        done \
     && : > /out/plugins.tsv \
-    && for p in ssh ldap files kafka; do \
+    && for p in ssh ldap files kafka dbx-mail; do \
          id="$(python3 -c "import json;print(json.load(open('/build/ws/$p/manifest.json'))['id'])")"; \
          ver="$(python3 -c "import json;print(json.load(open('/build/ws/$p/manifest.json'))['version'])")"; \
          f="$(ls /out/plugins/ | grep "^$id-")"; \
@@ -188,6 +214,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     fonts-dejavu-core \
     libfreetype6 \
     libssl3 \
+    # dbx-mail 的 keyring（sync-secret-service）链接 libdbus；headless 容器无
+    # dbus daemon 时插件侧自动落本地加密文件通道（secrets.rs 探测兜底）
+    libdbus-1-3 \
     openjdk-17-jre-headless \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=backend /out/linux/${TARGETARCH}/dbx-web /usr/local/bin/dbx-web

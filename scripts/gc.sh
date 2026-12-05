@@ -25,7 +25,8 @@
 # Env: GC_STALE_DAYS=7  GC_SESSION_DAYS=3  GC_LOG_DAYS=14  GC_DIST_KEEP=3
 #      GC_STORE_KEEP=3
 # Called automatically by release-local.sh after a successful release
-# (opt-out with --no-gc); safe to run standalone at any time.
+# (opt-out with --no-gc; it passes GC_STALE_DAYS=2 to cap build-cache
+# retention); safe to run standalone at any time.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -123,7 +124,7 @@ log "stale dist packages (keep newest ${DIST_KEEP} per plugin)"
 # DIST_KEEP packages is dead weight. Artifact names are produced by the
 # dbx-plugin CLI as "<id>-<version>-<target>.<ext>" — no whitespace, so `ls -t`
 # parsing is safe here.
-for P in ssh ldap files kafka; do
+for P in ssh ldap files kafka dbx-mail; do
   d="$ROOT/$P/dist"
   [ -d "$d" ] || continue
   # shellcheck disable=SC2012

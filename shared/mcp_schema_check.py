@@ -250,6 +250,21 @@ def wrong_value(prop):
     return None  # array/object 必填参数只参与缺参检查
 
 
+def is_unavailable_result(resp):
+    """True when a tool explicitly reports that its current runtime cannot serve it."""
+    if not isinstance(resp, dict):
+        return False
+    result = resp.get("result")
+    if not isinstance(result, dict) or not result.get("isError"):
+        return False
+    return any(
+        isinstance(item, dict)
+        and isinstance(item.get("text"), str)
+        and item["text"].lstrip().startswith("UNAVAILABLE:")
+        for item in result.get("content") or []
+    )
+
+
 def error_message(resp):
     """从 JSON-RPC 响应提取人类可读错误消息；返回 (is_error, message, kind)"""
     if not isinstance(resp, dict):
@@ -290,6 +305,22 @@ def strict_host_check(listing, rep):
         rep.drift("<envelope>", "tools", "tools/list result 为对象",
                   "result 缺失或非对象（严格宿主直接拒收）", "-", "-")
         return
+    # 2026-07-28 结果信封（ssh 2026-10-28 真机事故沉淀）：所有成功结果必须带
+    # resultType，列表结果还必须带 ttlMs(int>=0) + cacheScope(public|private)。
+    # 严格宿主逐字段校验且无兜底：缺一项即拒收整台服务器。此处不做类型折算。
+    if result.get("resultType") != "complete":
+        rep.drift("<envelope>", "resultType", 'result.resultType == "complete"',
+                  "实际 %r（2026-07-28 硬性要求；缺失即整服务器被严格宿主拒收）"
+                  % (result.get("resultType"),), "-", "-")
+    ttl_ms = result.get("ttlMs")
+    if not isinstance(ttl_ms, int) or isinstance(ttl_ms, bool) or ttl_ms < 0:
+        rep.drift("<envelope>", "ttlMs", "result.ttlMs 为 int >= 0",
+                  "实际 %r（2026-07-28 列表缓存信封必填）" % (ttl_ms,), "-", "-")
+    if result.get("cacheScope") not in ("public", "private"):
+        rep.drift("<envelope>", "cacheScope",
+                  'result.cacheScope ∈ {"public", "private"}',
+                  "实际 %r（2026-07-28 列表缓存信封必填）"
+                  % (result.get("cacheScope"),), "-", "-")
     tools = result.get("tools")
     if not isinstance(tools, list):
         rep.drift("<envelope>", "tools", "result.tools 为数组",
@@ -441,6 +472,12 @@ def probe_call(sc, tool_name, args, probe_timeout, rep, schema_says, behavior_ta
         return ("dead", "", None)
     is_err, msg, kind = error_message(resp)
     evidence = dict(request=args, response=truncate(resp))
+    if is_unavailable_result(resp):
+        rep.not_applicable += 1
+        rep.warn(tool_name, param,
+                 "探针不适用：工具在 standalone sidecar 中返回 UNAVAILABLE，运行时能力不可用",
+                 request=evidence["request"], response=evidence["response"])
+        return ("unavailable", msg, evidence)
     return (("error" if is_err else "accepted"), msg, evidence)
 
 
@@ -607,6 +644,35 @@ def run(binary, plugin_hint, probe_timeout, debug, only):
     if status != "ok":
         print("FATAL: initialize 失败（status=%s）" % status)
         return 2
+    init_result = init.get("result") or {}
+    # 2026-07-28 一致性：initialize 成功结果带 resultType，且协商版本必须落在
+    # 受支持集合内（请求 2024-11-05 时严格宿主按该修订版校验）。
+    if init_result.get("resultType") != "complete":
+        rep.drift("<initialize>", "resultType", 'result.resultType == "complete"',
+                  "实际 %r（2026-07-28 硬性要求）" % (init_result.get("resultType"),), "-", "-")
+    if init_result.get("protocolVersion") not in ("2026-07-28", "2024-11-05"):
+        rep.drift("<initialize>", "protocolVersion",
+                  'protocolVersion ∈ {"2026-07-28","2024-11-05"}',
+                  "实际 %r" % (init_result.get("protocolVersion"),), "-", "-")
+    # server/discover 是 2026-07-28 起的发现通道（MAY 调用）：缺失即视为
+    # 未适配该修订版，登记漂移。
+    status, discover = sc.request("server/discover", {}, 20)
+    discover_result = (discover or {}).get("result") or {}
+    if status != "ok":
+        rep.drift("<server/discover>", "-", "server/discover 返回成功结果",
+                  "status=%s" % status, "-", "-")
+    else:
+        versions = discover_result.get("supportedVersions")
+        if not isinstance(versions, list) or "2026-07-28" not in versions \
+                or "2024-11-05" not in versions:
+            rep.drift("<server/discover>", "supportedVersions",
+                      'supportedVersions 含 "2026-07-28" 与 "2024-11-05"',
+                      "实际 %r" % (versions,), "-", "-")
+        if discover_result.get("resultType") != "complete":
+            rep.drift("<server/discover>", "resultType",
+                      'result.resultType == "complete"',
+                      "实际 %r" % (discover_result.get("resultType"),), "-", "-")
+
     server_info = (init.get("result") or {}).get("serverInfo") or {}
     plugin = server_info.get("name", plugin_hint or "<unknown>")
     print("=== %s ===" % plugin)

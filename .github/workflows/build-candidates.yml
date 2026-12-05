@@ -32,6 +32,10 @@ concurrency:
 
 env:
   PLUGIN_CLI_VERSION: '0.1.3'
+  # ssh/files 经 rustls 引入 aws-lc-sys；Windows MSVC 没有 NASM 时走包内预置
+  # 对象路径（与各插件仓 CI 的 env 对齐），否则 candidate 打包会在 MSVC 上
+  # 编译 C 失败。
+  AWS_LC_SYS_PREBUILT_NASM: "1"
 
 jobs:
   # Resolve which plugins actually changed so the platform matrix only rebuilds
@@ -52,7 +56,7 @@ jobs:
 
       - name: Check out source
         if: github.event_name != 'workflow_dispatch'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -95,7 +99,7 @@ jobs:
         plugin: ${{ fromJSON(needs.changes.outputs.plugins) }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check out plugin submodule (shallow)
         run: |
@@ -107,9 +111,11 @@ jobs:
         run: npm install --global pnpm@11.24.0
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          # Pinned per plugin .nvmrc — the single version source shared with
+          # local scripts (scripts/build.sh read it too).
+          node-version-file: ${{ matrix.plugin }}/.nvmrc
           cache: pnpm
           cache-dependency-path: ${{ matrix.plugin }}/frontend/pnpm-lock.yaml
 
@@ -122,7 +128,7 @@ jobs:
           pnpm --dir frontend build
 
       - name: Upload prebuilt UI
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: frontend-ui-${{ matrix.plugin }}
           # Glob (not a bare directory) pins the artifact root at <plugin>/ui,
@@ -136,6 +142,15 @@ jobs:
     name: ${{ matrix.plugin }} / ${{ matrix.target }}
     needs: [changes, frontend]
     timeout-minutes: 45
+    # sccache caches rustc invocations (same rationale as files/ci.yml):
+    # `dbx-plugin package` rebuilds the sidecar from a staging copy with its
+    # own target dir, so rust-cache cannot help that step — sccache's
+    # content-keyed compilation cache can. A local-dir backend persisted via
+    # actions/cache keeps a restore miss a cold build instead of a red run.
+    env:
+      RUSTC_WRAPPER: sccache
+      SCCACHE_DIR: ${{ github.workspace }}/.sccache-cache
+      CARGO_INCREMENTAL: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -147,7 +162,7 @@ jobs:
         shell: bash
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Check out required submodules (shallow)
         run: |
@@ -171,7 +186,12 @@ jobs:
         if: runner.os == 'Linux' && (matrix.plugin == 'ssh' || matrix.plugin == 'files')
         run: |
           sudo apt-get update
-          sudo apt-get install -y pkg-config libdbus-1-dev nasm
+          sudo apt-get install -y pkg-config libudev-dev nasm
+          # libudev-dev: ssh 的 serialport 4 经 libudev-sys 枚举串口。
+          # setup-python@v7 会把 PKG_CONFIG_PATH 设成 Python 自己的
+          # pkgconfig 目录、遮蔽系统路径，pkg-config 因此找不到 libudev.pc
+          # （v5 无此行为，属 v7 升级的连锁影响）——把系统路径加回去。
+          echo "PKG_CONFIG_PATH=/usr/lib/x86_64-linux-gnu/pkgconfig:/usr/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
           # The plugin CLI invokes a bare `cargo build` while packaging. Route it
           # through cargo-zigbuild so Linux sidecars link against a low glibc
           # baseline: the official docker image runtime is debian:bookworm-slim
@@ -179,8 +199,21 @@ jobs:
           # which kills the sidecar in the loader (exit status 1) — seen as
           # "Plugin initialization failed" on web/docker installs
           # (dbx-plugin-ssh#8, dbx-plugin-ssh#58).
-          pip3 install --user --break-system-packages ziglang
+          # zig comes from the ziglang pip wheel; its ~/.local/bin shim proved
+          # unresolvable on current runner images ("Failed to find zig"), so
+          # expose it deterministically as a shim in the wrappers dir (already
+          # first on PATH via GITHUB_PATH below).
+          python3 -m pip install --break-system-packages ziglang
+          python3 -m ziglang version
           mkdir -p "$HOME/.cargo/wrappers"
+          # The packaging CLI spawns cargo with a restricted PATH: it does
+          # include this wrappers dir (the cargo shim is found there) but not
+          # python3 — so the zig shim must call python by ABSOLUTE path or
+          # cargo-zigbuild reads an empty "zig version" ("empty string,
+          # expected a semver version").
+          PY3="$(command -v python3)"
+          printf '#!/bin/sh\nexec "%s" -m ziglang "$@"\n' "$PY3" > "$HOME/.cargo/wrappers/zig"
+          chmod +x "$HOME/.cargo/wrappers/zig"
           CARGO_BIN="$(command -v cargo)"
           cat > "$HOME/.cargo/wrappers/cargo" <<'WRAPPER'
           #!/bin/sh
@@ -223,32 +256,44 @@ jobs:
           # already packages them with CGO_ENABLED=0; keep candidates identical.
           echo "CGO_ENABLED=0" >> "$GITHUB_ENV"
 
-      - name: Install Windows native dependencies
-        if: runner.os == 'Windows' && (matrix.plugin == 'ssh' || matrix.plugin == 'files')
-        shell: pwsh
-        run: choco install nasm -y --no-progress
-
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version-file: ${{ matrix.plugin }}/.nvmrc
 
       - name: Set up Go
         if: matrix.plugin == 'ldap' || matrix.plugin == 'kafka'
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           # >= backend go.mod (ldap 1.24, kafka 1.26) so the packaging CLI's
           # `go build` never triggers a per-job GOTOOLCHAIN auto-download.
           go-version: '1.26.x'
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.x'
 
       - name: Set up Rust
         if: matrix.plugin == 'ssh' || matrix.plugin == 'files'
         uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up sccache
+        if: matrix.plugin == 'ssh' || matrix.plugin == 'files'
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Cache sccache store
+        if: matrix.plugin == 'ssh' || matrix.plugin == 'files'
+        uses: actions/cache@v6
+        with:
+          path: ${{ github.workspace }}/.sccache-cache
+          # Primary key carries plugin + target so the parallel matrix saves
+          # never collide; the restore prefix lets sibling jobs share
+          # compilations.
+          key: sccache-${{ runner.os }}-${{ matrix.plugin }}-${{ matrix.target }}-${{ hashFiles(format('{0}/backend/Cargo.lock', matrix.plugin)) }}
+          restore-keys: |
+            sccache-${{ runner.os }}-${{ matrix.plugin }}-${{ matrix.target }}-
+            sccache-${{ runner.os }}-${{ matrix.plugin }}-
 
       - name: Cache Rust build
         if: matrix.plugin == 'ssh' || matrix.plugin == 'files'
@@ -263,7 +308,7 @@ jobs:
         run: npm install --global "@dbx-app/plugin-cli@${PLUGIN_CLI_VERSION}"
 
       - name: Download prebuilt UI
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: frontend-ui-${{ matrix.plugin }}
           path: ${{ matrix.plugin }}/ui
@@ -279,7 +324,7 @@ jobs:
         run: bash scripts/build.sh
 
       - name: Upload candidate
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dbx-plugin-${{ matrix.plugin }}-${{ matrix.target }}
           if-no-files-found: error
@@ -295,10 +340,10 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Check out source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download all candidates
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: dbx-plugin-*
           path: candidate-artifacts
@@ -308,7 +353,7 @@ jobs:
         run: python3 shared/release/validate_artifact_set.py candidate-artifacts
 
       - name: Publish combined candidate bundle
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: dbx-plugin-candidates-${{ github.sha }}
           path: candidate-artifacts

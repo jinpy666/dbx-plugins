@@ -14,6 +14,10 @@ description: DBX 插件族（ssh / ldap / files / kafka）通用开发规范与�
 各插件专项入口见 skills：`dbx-ssh-sftp-dev`（用户级）、`dbx-ldap-dev`、
 `dbx-files-dev`、`dbx-kafka-dev`、`dbx-host-e2e`。
 
+邮件插件 `dbx-mail/`（Rust 侧车 + React/Vite，对标 `flectar/mail`）的上游跟踪与
+吸收走 `dbx-mail-upstream-sync`：它不是简单拉取，vendoring 的 core 需要判断
+影响面后选「补丁回填」或「整体 re-vendor」。
+
 ## 环境准备（一次性）
 
 ```bash

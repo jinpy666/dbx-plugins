@@ -47,8 +47,10 @@
 #                                               #   old logs, old dist packages,
 #                                               #   old plugin-store versions,
 #                                               #   docker smoke leftovers);
-#                                               #   scripts/gc.sh can also be run
-#                                               #   standalone
+#                                               #   build caches are kept ≤ 2 days
+#                                               #   here (gc.sh standalone defaults
+#                                               #   to 7); scripts/gc.sh can also
+#                                               #   be run standalone
 #   scripts/release-local.sh --plan            # print what changed and what would
 #                                               #   build/install — no side effects
 # Plugins and host are git submodules; plugin fingerprints are computed inside
@@ -78,7 +80,9 @@ INSTALLED_APP="/Applications/DBX.app"
 # kafka (Go, like ldap) rides the same generic loop: plugin_fingerprint's ver
 # hash is guarded for Go plugins (no Cargo.toml/lock), and the build/install
 # steps only assume <plugin>/scripts/build.sh + manifest.json.
-PLUGINS=(ssh ldap files kafka)
+# dbx-mail (Rust + npm-vite UI at repo root, independent git repo) rides the
+# same loop via its own scripts/build.sh.
+PLUGINS=(ssh ldap files kafka dbx-mail)
 STATE_DIR="$ROOT/.release-state"
 mkdir -p "$STATE_DIR/logs"
 T0="$(date +%s)"
@@ -465,7 +469,11 @@ PY
 # ---------------------------------------------------------------------------
 if [ "$NO_GC" = 0 ]; then
   log "step 6/6: garbage collection"
-  "$ROOT/scripts/gc.sh" || echo "WARN: garbage collection failed — release is still complete" >&2
+  # Build caches (Rust targets) are fully regenerable, so release runs keep
+  # them only 2 days instead of gc.sh's standalone 7-day default; a pre-set
+  # GC_STALE_DAYS still wins.
+  GC_STALE_DAYS="${GC_STALE_DAYS:-2}" "$ROOT/scripts/gc.sh" \
+    || echo "WARN: garbage collection failed — release is still complete" >&2
 else
   echo "skip garbage collection (--no-gc)"
 fi

@@ -1,9 +1,6 @@
 # 构建上下文 = 本工作区根（deploy/web/Dockerfile）。排除依赖与产物，
 # 插件前端/侧车在镜像内重新构建，不能复用 macOS 产物。
 **/node_modules/
-**/dist/
-**/ui/
-**/target/
 **/__pycache__/
 .git/
 .mimosa/
@@ -13,3 +10,15 @@
 *.log
 *.dbxp
 .DS_Store
+# ssh 子仓的 review worktree 副本（整目录剔除，显著减上下文体积）
+.worktrees/
+
+# 构建产物目录：无锚定的通配曾把源码树里的同名目录连带剔除
+# （ssh/frontend/src/components/ui 是源码组件、ssh/frontend/vendor/fig-npm/*/
+# dist 是 vendored 依赖，缺了它们 docker 构建缺组件/模块解析失败），
+# 因此通配后必须负向豁免这些源码路径。
+**/ui/
+!**/src/components/ui/
+**/dist/
+!ssh/frontend/vendor/fig-npm/*/dist/
+**/target/

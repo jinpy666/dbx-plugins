@@ -1054,3 +1054,101 @@ app 内 sidecar simple bind → 结果回流」全链路真机实证成立，§2
 
 **验证**：cargo check -p dbx --lib --bins --tests 0 警告 0 错误；前端
 typecheck 通过；vitest 1354 文件 / 14208 用例全绿。
+
+## 2026-11-30 本地二开补丁：workspace-window 快照键与前端构建模式解耦（本地 debug 包无法退出）
+
+> 注：本节方案已被「2026-12-03 上游 PR #15982 审查跟进」取代，仅保留过程记录。
+
+**现象**：用 `scripts/release-local.sh`（`tauri build --debug`）产出的 DBX.app
+退出时提示 “DBX 无法保存打开的标签页草稿，因此已取消退出 … 详情：Workspace
+snapshot does not belong to a live caller window”，退出被反复取消。
+
+**根因**：
+
+- 前端 `apps/desktop/src/lib/app/workspaceWindows.ts` 用 `import.meta.env.DEV`
+  生成快照 key（`vite build` 恒为 false → `workspace-window:<label>`）。
+- 后端 `src-tauri/src/commands/app_settings.rs` 的 `save_detached_tab_handoff`
+  用 `cfg!(debug_assertions)` 校验（`tauri build --debug` 为 true → 只接受
+  `workspace-window:development:<label>`）。
+- `tauri build --debug` 恰好是「生产前端 + debug Rust」组合，双方 key 永远不一致。
+  `queryStore.flushPendingPersist()` 抛出该错，`App.vue` 的
+  `finishAppCloseWithRequiredPersist` 据此取消退出。日常自动保存同样一直失败
+  （被 `saveTabsQueue` 链条吞掉，只在退出时暴露）。
+- 实证：`host/dist/assets/queryStore-*.js` 只有 `workspace-window:` 字面量；
+  `/Applications/DBX.app` 与 `host/target/debug/bundle/.../dbx` 的 SHA-256 一致，
+  确认为 debug bundle。
+
+**为什么插件 / shared 层无法解决**：错误由宿主 `src-tauri` 命令直接产生，插件
+与 `shared/frontend/` 公共适配层都不经过该 IPC；唯一不动宿主的替代是把
+`release-local.sh` 改为 release 构建，会牺牲日常 debug bundle 的构建速度，且
+`tauri build --debug` 这个组合本身仍然是坏的。
+
+**改动范围**（单文件，独立 host 提交）：`src-tauri/src/commands/app_settings.rs`
+
+- 新增 `workspace_window_snapshot_key(window_label, dev)`，并把两处
+  `cfg!(debug_assertions)` 改为 `tauri::is_dev()`：`tauri::is_dev()` 反映的是
+  Tauri CLI 是否打包 custom protocol（=`vite dev` vs `vite build`），与前端
+  `import.meta.env.DEV` 完全对应；`debug_assertions` 在 `tauri build --debug`
+  下为 true，正是本次错配来源。debug bundle 现在与 release 一样使用无前缀 key，
+  `tauri dev` 仍使用 `development:` 前缀，两态互不污染。
+- `save_detached_tab_handoff` 与 `complete_window_close` 共用同一 key 生成函数，
+  避免保存/清理两侧再次分叉；label 归属校验保持不变（不能写其他窗口快照）。
+- 新增 1 个单测覆盖 dev/prod 两种前缀与不同窗口 label。
+
+**上游冲突风险**：低。改动集中在 9d0586e5b（#8116）引入的 workspace-window
+key 逻辑附近；上游若修同一处会产生小 hunk 冲突，可直接取上游版本丢弃本补丁。
+下次 `host-sync.sh sync` 后按惯例跑 `contract` 并复验退出 / 恢复流。
+
+**验证**：`cargo test --lib app_settings::tests` 6 通过；rustfmt 通过；用
+`release-local.sh --force-host --skip-plugins` 重建 debug bundle 并安装
+`/Applications/DBX.app` 后真机复验：启动后 `development_open_tabs` 与
+`workspace-window:main` 均成功写入（修复前自动保存一直失败）；`quit app "DBX"`
+在 2 秒内正常退出，不再出现 “用户已取消”/草稿保存失败提示；重新启动后 3 个
+tab（含 `deployment_v10.9.5.sql`）完整恢复。
+
+## 2026-12-03 上游 PR #15982 审查跟进：workspace 快照命名空间改由宿主后端持有
+
+**审查结论**：11-30 的补丁（`tauri::is_dev()` 对齐前端 `import.meta.env.DEV`，
+即上一节）被维护者 t8y2 指出两处阻塞，已按 review 建议重做：
+
+1. `tauri build --debug` 下 `tauri::is_dev()` 为 false，debug 构建会读写并覆盖
+   已安装正式版的 `workspace-window:main` / `workspace-window:dbx-tab-*` 快照，
+   破坏 `eab263d3b4` 的并行隔离。
+2. `complete_window_close` 与 `queryStore.ts` 会在 `development_open_tabs` 与
+   正式版 key 之间脑裂。
+
+**新改法**（PR 分支 `upstream-fix/workspace-snapshot-dev-mode` 单提交
+force-push，head `f58fbecbd`）：
+
+- `workspace_window_snapshot_key(label)` 内部以 `cfg!(debug_assertions)` 为唯一
+  命名空间真源（与 `open_tabs_state_key`、单实例隔离一致），移除
+  `tauri::is_dev()`。
+- 新增 `save_workspace_window_snapshot` / `load_workspace_window_snapshot` /
+  `list_workspace_window_snapshots`：key 由调用窗口 + 构建命名空间在宿主侧生成，
+  前端只传 payload/几何信息；`complete_window_close` 复用同一 key 构造。
+- 前端 `workspaceWindows.ts` 删除 `import.meta.env.DEV` 的 `PREFIX`，改调上述
+  命令；`updatePreparation.ts` 持久化允许列表补充三个命令；
+  `save_detached_tab_handoff` 对 `workspace-window:` 的防御校验保留。
+
+**本地 main**：同一修复已 cherry-pick 为 `c9a8e34ef`，替换 11-30 的
+`tauri::is_dev` 版本；上游 PR 合并后删除对应本地提交。
+
+**验证**：
+
+- PR 分支：`cargo test --lib app_settings::tests` 7 通过；`cargo fmt --check`
+  通过；workspaceWindows / updatePreparation / queryStore.workspaceRestore
+  vitest 通过。
+- 本地 main（含同一改动）：`cargo test --lib app_settings::tests` 7 通过；
+  `cargo fmt --check` 通过；`NODE_OPTIONS=--max-old-space-size=8192 vue-tsc
+  --noEmit`（CI 同款堆上限）通过；workspaceWindows / updatePreparation vitest
+  通过。
+- `tauri build --debug` 真机复验待补（保存与关窗清理已共用宿主生成的同一 key，
+  原先的前后端 key 错配路径不存在）。
+
+**上游状态**：`upstream/main` HEAD `082a89cd4` 在
+`src-tauri/src/commands/mod.rs`、`apps/desktop/src/i18n/locales/th.ts`、
+`ru.ts` 留有未解决的冲突标记（无法构建）。本次未以其为基线，等上游修复后再
+`host-sync.sh sync`，避免把坏状态并入本地 main。
+
+**为什么只能改宿主**：错误产生于宿主 `save_detached_tab_handoff` 的 IPC 校验与
+快照 key 命名，插件与 `shared/frontend/` 不经过该路径。

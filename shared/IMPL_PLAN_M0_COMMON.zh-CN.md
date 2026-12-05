@@ -157,7 +157,7 @@ if err := server.Serve(); err != nil { ... }
 | `name` / `host` / `port` / `username` | `connection.*` 顶层 | 标准字段 |
 | `password` | `connection.password` | 明文密码类 |
 | `config` | `connection.external_config.<field_key>` | 非敏感配置（snake_case key） |
-| `secret` | `connection.connection_secrets.<field_key>` | 敏感凭据，宿主管加密存储 |
+| `secret` | `connection.connection_secrets.<field_key>` | 敏感凭据，宿主持有、插件侧零落盘（宿主本地 secret 库为明文落盘 + 数据目录权限防护，非加密，勿再表述为"加密存储"） |
 
 **拨号语义**（方案 D5，不重复宿主）：网络层一律连 `runtime.host:port`
 （DBX 隧道/代理出口）；逻辑主机（TLS SNI、Kerberos SPN、rclone host 参数展示）

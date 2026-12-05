@@ -14,3 +14,6 @@
 [submodule "kafka"]
 	path = kafka
 	url = git@github.com:jinpy666/dbx-plugin-kafka.git
+[submodule "dbx-mail"]
+	path = dbx-mail
+	url = git@github.com:jinpy666/dbx-plugin-mail.git

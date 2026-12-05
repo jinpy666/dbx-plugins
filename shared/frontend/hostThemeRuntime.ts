@@ -49,7 +49,7 @@ export interface HostEnvironmentEventLike {
   theme?: unknown;
 }
 
-export interface HostEnvironmentApiLike<A, T> {
+export interface HostEnvironmentApiLike<A> {
   onEvent?(listener: (event: HostEnvironmentEventLike) => void): () => void;
   onContext?(listener: (context: Record<string, unknown>) => void): () => void;
   /** Legacy optional callback; current bridges use onContext. */
@@ -81,7 +81,7 @@ export interface SubscribeHostEnvironmentOptions<T> {
 // 兼容）+ appearance（onAppearanceChange ?? themeChannel）。后端事件不经此——
 // 插件保留自己的 api.onEvent(handleEvent) 订阅。返回聚合退订函数。
 export function subscribeHostEnvironment<A = unknown, T = unknown>(
-  api: HostEnvironmentApiLike<A, T>,
+  api: HostEnvironmentApiLike<A>,
   handlers: HostEnvironmentHandlers<A, T>,
   options: SubscribeHostEnvironmentOptions<T> = {},
 ): () => void {

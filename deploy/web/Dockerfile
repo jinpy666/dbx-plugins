@@ -45,19 +45,24 @@ COPY ssh/frontend/ ssh/frontend/
 COPY files/frontend/ files/frontend/
 COPY ldap/frontend/ ldap/frontend/
 COPY kafka/frontend/ kafka/frontend/
-# 四插件前端有跨出 frontend/ 的相对引用（src 深层文件逐级上溯到插件仓根）：
-# 自带宿主适配公共代码 shared/frontend、主题桥、仓根 assets/lib/vendor/scripts、
-# kafka 的 shared/contracts 等。逐项按实际解析路径补齐（多阶段最终镜像不带）：
-COPY ssh/assets/ ssh/assets/
-COPY ssh/scripts/ ssh/scripts/
+# 插件前端引用各插件仓内 shared/frontend（相对 frontend 的 ../..），须一并拷入；
+# 工作区根 shared/ 是同步源，不是插件构建的解析目标。
+# 另有跨出 frontend/ 的仓根引用：assets/（PluginLogo ?raw）、ssh/scripts/ 等。
 COPY ssh/shared/ ssh/shared/
 COPY files/shared/ files/shared/
 COPY ldap/shared/ ldap/shared/
 COPY kafka/shared/ kafka/shared/
+COPY ssh/assets/ ssh/assets/
+COPY files/assets/ files/assets/
+COPY ldap/assets/ ldap/assets/
+COPY kafka/assets/ kafka/assets/
+COPY ssh/scripts/ ssh/scripts/
 # pnpm store 走 cache mount：四个前端依赖在层失效（源码变更）后不必全量重拉，
-# 与 Stage 1 的宿主前端同一份 store。
-RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
-    npm i -g pnpm \
+# 与 Stage 1 的宿主前端同一份 store。pnpm>=11 自管版本会改用 @pnpm/exe 独立
+# 二进制，依赖 libatomic（node:22-slim 未带），须先装上。
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 \
+    && rm -rf /var/lib/apt/lists/* \
+    && npm i -g pnpm \
     && for p in ssh files ldap kafka; do \
          cd "/build/$p/frontend" \
          && (pnpm install --frozen-lockfile || pnpm install) \
@@ -71,6 +76,8 @@ RUN --mount=type=cache,target=/root/.local/share/pnpm/store \
 COPY dbx-mail/package.json dbx-mail/package-lock.json dbx-mail/tsconfig.json \
      dbx-mail/vite.config.ts dbx-mail/index.html /build/dbx-mail/
 COPY dbx-mail/src/ /build/dbx-mail/src/
+# src 里跨出 src/ 引用 mail 仓自己的 shared/frontend（pluginStorage、主题桥）
+COPY dbx-mail/shared/ /build/dbx-mail/shared/
 RUN --mount=type=cache,target=/root/.npm,id=npm-dbx-mail \
     cd /build/dbx-mail \
     && npm ci --no-audit --no-fund \
@@ -169,6 +176,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry \
     && ARCH_PREFIX="$(echo "$RUST_TARGET" | cut -d- -f1)-linux-gnu" \
     && CLI=/out/cli/dbx-plugin \
     && mkdir -p /out/plugins /out/linux \
+    # files 的 package.include 含 bin/（本地空目录，git 不跟踪空目录，检出即缺失）
+    && mkdir -p /build/ws/files/bin \
     && for p in ssh files dbx-mail; do \
          cd "/build/ws/$p" \
          && env -u DBX_PLUGIN_SDK_ROOT PATH="/wrappers:$PATH" DBX_RUST_TARGET="$RUST_TARGET" \
